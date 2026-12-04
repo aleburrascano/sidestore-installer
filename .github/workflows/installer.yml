@@ -1,0 +1,124 @@
+name: installer
+
+on:
+  push:
+    tags: ["installer-*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: 1.100.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: installer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update && rustup default "$RUST_VERSION"
+      - run: cargo clippy --locked -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+          - name: macos-universal
+            os: macos-14
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: windows-x86_64
+            os: windows-2022
+            targets: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: installer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+          for target in ${{ matrix.targets }}; do rustup target add "$target"; done
+      - name: Build
+        run: |
+          for target in ${{ matrix.targets }}; do cargo build --release --locked --target "$target"; done
+      - name: Check the Linux binary needs no OpenSSL and nothing newer than glibc 2.35
+        if: startsWith(matrix.name, 'linux-')
+        run: |
+          bin="target/${{ matrix.targets }}/release/sidestore-installer"
+          if readelf -d "$bin" | grep -Ei 'libssl|libcrypto'; then echo "binary links OpenSSL" >&2; exit 1; fi
+          newest=$(readelf -V "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "newest glibc symbol: $newest"
+          [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
+      - name: Package
+        run: |
+          mkdir -p dist
+          case "${{ matrix.name }}" in
+            macos-universal)
+              lipo -create -output dist/sidestore-installer \
+                target/aarch64-apple-darwin/release/sidestore-installer \
+                target/x86_64-apple-darwin/release/sidestore-installer
+              ;;
+            windows-x86_64)
+              cp target/x86_64-pc-windows-msvc/release/sidestore-installer.exe dist/
+              ;;
+            *)
+              cp "target/${{ matrix.targets }}/release/sidestore-installer" dist/
+              ;;
+          esac
+          cd dist
+          if [ "${{ matrix.name }}" = windows-x86_64 ]; then
+            7z a "sidestore-installer-${{ matrix.name }}.zip" sidestore-installer.exe
+            rm sidestore-installer.exe
+          else
+            chmod +x sidestore-installer
+            tar -czf "sidestore-installer-${{ matrix.name }}.tar.gz" sidestore-installer
+            rm sidestore-installer
+          fi
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidestore-installer-${{ matrix.name }}
+          path: installer/dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum sidestore-installer-* > SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" \
+              --notes "SideStore installer. Run it with the iPhone plugged in; see installer/README.md."
+          fi
